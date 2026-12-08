@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terlik Oyunu</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  #wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%}
+  canvas{max-width:96vw;max-height:88vh;cursor:none;border-radius:8px;box-shadow:0 0 40px #000}
+  #bar{margin-top:10px;display:flex;gap:16px;align-items:center;font-size:15px}
+  button,label.btn{background:#f5c400;color:#222;border:0;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600}
+  #sayac{min-width:90px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="bar">
+    <span id="sayac">Vuruş: 0</span>
+    <button id="reset">Sıfırla</button>
+    <label class="btn">Başka fotoğraf<input id="file" type="file" accept="image/*" hidden></label>
+    <label class="btn">Terlik PNG<input id="slfile" type="file" accept="image/png" hidden></label>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let face = new Image();
+let slipperImg = null;          // slipper.png bulunursa kullanılır, yoksa çizilir
+let W = 800, H = 600;
+
+// ---------- Görselleri yükle ----------
+function setFace(src){
+  face = new Image();
+  face.onload = () => {
+    const s = Math.min(1, 900 / face.naturalWidth);
+    W = canvas.width  = Math.round(face.naturalWidth * s);
+    H = canvas.height = Math.round(face.naturalHeight * s);
+    resetGame();
+  };
+  face.src = src;
+}
+function setSlipper(src){
+  const i = new Image();
+  i.onload = () => slipperImg = i;
+  i.src = src;
+}
+setFace('face.png');
+setSlipper('slipper.png');      // yoksa sessizce procedural terlik kullanılır
+
+document.getElementById('file').onchange = e => {
+  const f = e.target.files[0]; if (f) setFace(URL.createObjectURL(f));
+};
+document.getElementById('slfile').onchange = e => {
+  const f = e.target.files[0]; if (f) setSlipper(URL.createObjectURL(f));
+};
+
+// ---------- Oyun durumu ----------
+let hits = 0, redness = 0;
+let marks = [];      // kalıcı kırmızı izler
+let bulges = [];     // şişme efekti (zamanla söner)
+let particles = [];
+let texts = [];
+let shake = {x:0,y:0,rot:0,squash:0,dx:0,dy:0};
+let mouse = {x:W/2,y:H/2};
+let swing = 0;       // 0..1 terlik savurma animasyonu
+let swingDir = 1;
+
+function resetGame(){
+  hits = 0; redness = 0; marks = []; bulges = []; particles = []; texts = [];
+  document.getElementById('sayac').textContent = 'Vuruş: 0';
+}
+document.getElementById('reset').onclick = resetGame;
+
+// ---------- Ses (WebAudio ile üretilir) ----------
+let ac;
+function slapSound(power){
+  ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+  const t = ac.currentTime;
+  // "şap" gürültü patlaması
+  const len = ac.sampleRate * 0.15;
+  const buf = ac.createBuffer(1, len, ac.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<len;i++) d[i] = (Math.random()*2-1) * Math.pow(1 - i/len, 3);
+  const n = ac.createBufferSource(); n.buffer = buf;
+  const bp = ac.createBiquadFilter(); bp.type='bandpass';
+  bp.frequency.value = 1800 + Math.random()*1200; bp.Q.value = 0.9;
+  const g = ac.createGain(); g.gain.value = 0.9*power;
+  n.connect(bp).connect(g).connect(ac.destination); n.start(t);
+  // gümbürtü
+  const o = ac.createOscillator(), og = ac.createGain();
+  o.frequency.setValueAtTime(220, t);
+  o.frequency.exponentialRampToValueAtTime(50, t+0.12);
+  og.gain.setValueAtTime(0.7*power, t);
+  og.gain.exponentialRampToValueAtTime(0.001, t+0.14);
+  o.connect(og).connect(ac.destination); o.start(t); o.stop(t+0.15);
+}
+
+// ---------- Vuruş ----------
+const WORDS = ['ŞAP!','ŞAPP!','PAT!','TAK!','ŞLAK!'];
+function hit(x,y){
+  hits++;
+  redness = Math.min(0.55, redness + 0.03);
+  document.getElementById('sayac').textContent = 'Vuruş: ' + hits;
+  const power = 0.7 + Math.random()*0.4;
+  slapSound(power);
+
+  // yüzün değişmesi: sarsıntı + ezilme + vurulan yöne kayma
+  const cx = W/2, cy = H/2;
+  const ang = Math.atan2(y-cy, x-cx);
+  shake.dx = -Math.cos(ang) * 28; shake.dy = -Math.sin(ang) * 18;
+  shake.rot = (Math.random()<.5?-1:1) * (0.05 + Math.random()*0.06);
+  shake.squash = 0.12;
+
+  // kalıcı kırmızı iz + şişme
+  marks.push({x,y,r:40+Math.random()*25,a:0.45});
+  if (marks.length > 25) marks.shift();
+  bulges.push({x,y,r:70+Math.random()*30,life:1});
+
+  // VFX parçacıkları
+  for (let i=0;i<26;i++){
+    const a = Math.random()*Math.PI*2, v = 3+Math.random()*9;
+    particles.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,life:1,
+      size:3+Math.random()*6, hue: Math.random()<.5?50:20, star: Math.random()<.4});
+  }
+  particles.push({x,y,ring:true,r:10,life:1});
+  texts.push({x,y:y-30,t:WORDS[Math.floor(Math.random()*WORDS.length)],life:1,rot:(Math.random()-.5)*0.5});
+}
+
+canvas.addEventListener('mousemove', e => setMouse(e));
+canvas.addEventListener('touchmove', e => { setMouse(e.touches[0]); e.preventDefault(); }, {passive:false});
+function setMouse(e){
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * W / r.width;
+  mouse.y = (e.clientY - r.top) * H / r.height;
+}
+function startSwing(e){
+  setMouse(e);
+  if (swing > 0) return;
+  swing = 0.001; swingDir = 1;
+  const px = mouse.x, py = mouse.y;
+  setTimeout(() => hit(px,py), 70);   // terlik yüze değdiği an
+}
+canvas.addEventListener('mousedown', e => { if (e.button === 0) startSwing(e); });
+canvas.addEventListener('touchstart', e => { startSwing(e.touches[0]); e.preventDefault(); }, {passive:false});
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+// ---------- Terlik çizimi ----------
+function drawSlipper(x,y,tilt,scale){
+  ctx.save();
+  ctx.translate(x,y); ctx.rotate(tilt); ctx.scale(scale,scale);
+  if (slipperImg){
+    const w = 150, h = w * slipperImg.naturalHeight / slipperImg.naturalWidth;
+    ctx.drawImage(slipperImg, -w/2, -h/2, w, h);
+  } else {
+    ctx.shadowColor='rgba(0,0,0,.4)'; ctx.shadowBlur=14; ctx.shadowOffsetY=8;
+    // taban
+    ctx.fillStyle='#f6c90e'; ctx.strokeStyle='#b88a00'; ctx.lineWidth=4;
+    ctx.beginPath();
+    ctx.moveTo(0,-95);
+    ctx.bezierCurveTo(48,-95,52,-30,42,20);
+    ctx.bezierCurveTo(36,70,34,95,0,98);
+    ctx.bezierCurveTo(-34,95,-36,70,-42,20);
+    ctx.bezierCurveTo(-52,-30,-48,-95,0,-95);
+    ctx.fill(); ctx.shadowColor='transparent'; ctx.stroke();
+    // üst bant
+    ctx.fillStyle='#ffe34d';
+    ctx.beginPath();
+    ctx.moveTo(-44,-25);
+    ctx.quadraticCurveTo(0,-85,44,-25);
+    ctx.lineTo(36,-5);
+    ctx.quadraticCurveTo(0,-50,-36,-5);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    // tabandaki çizgiler
+    ctx.strokeStyle='rgba(150,110,0,.45)'; ctx.lineWidth=3;
+    for (let i=0;i<4;i++){ ctx.beginPath(); ctx.moveTo(-20,35+i*14); ctx.lineTo(20,35+i*14); ctx.stroke(); }
+  }
+  ctx.restore();
+}
+
+function drawStar(x,y,r,rot){
+  ctx.beginPath();
+  for (let i=0;i<10;i++){
+    const a = rot + i*Math.PI/5, rr = i%2 ? r*0.45 : r;
+    ctx.lineTo(x+Math.cos(a)*rr, y+Math.sin(a)*rr);
+  }
+  ctx.closePath(); ctx.fill();
+}
+
+// ---------- Ana döngü ----------
+function frame(){
+  ctx.clearRect(0,0,W,H);
+  if (face.complete && face.naturalWidth){
+    // sarsıntı yavaş yavaş sönsün
+    shake.dx *= 0.82; shake.dy *= 0.82; shake.rot *= 0.85; shake.squash *= 0.85;
+
+    ctx.save();
+    ctx.translate(W/2 + shake.dx, H/2 + shake.dy);
+    ctx.rotate(shake.rot);
+    ctx.scale(1 + shake.squash, 1 - shake.squash*0.8);   // yüz ezilir
+    ctx.translate(-W/2, -H/2);
+
+    ctx.drawImage(face, 0, 0, W, H);
+
+    // şişme: vurulan bölge büyütülmüş çizilir
+    for (const b of bulges){
+      ctx.save();
+      ctx.beginPath(); ctx.arc(b.x,b.y,b.r,0,Math.PI*2); ctx.clip();
+      const s = 1 + 0.25*b.life;
+      ctx.translate(b.x,b.y); ctx.scale(s,s); ctx.translate(-b.x,-b.y);
+      ctx.drawImage(face,0,0,W,H);
+      ctx.restore();
+      b.life -= 0.012;
+    }
+    bulges = bulges.filter(b => b.life > 0);
+
+    // kızarıklık (her vuruşta artar) + kalıcı izler
+    ctx.globalCompositeOperation = 'multiply';
+    for (const m of marks){
+      const g = ctx.createRadialGradient(m.x,m.y,0,m.x,m.y,m.r);
+      g.addColorStop(0,`rgba(255,60,60,${m.a})`); g.addColorStop(1,'rgba(255,60,60,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(m.x,m.y,m.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = `rgba(255,40,40,${redness*0.25})`;
+    ctx.fillRect(0,0,W,H);
+    ctx.restore();
+  }
+
+  // parçacıklar
+  for (const p of particles){
+    if (p.ring){
+      p.r += 7; p.life -= 0.07;
+      ctx.strokeStyle = `rgba(255,255,255,${Math.max(p.life,0)})`; ctx.lineWidth = 5*p.life;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.stroke();
+      continue;
+    }
+    p.x += p.vx; p.y += p.vy; p.vy += 0.25; p.vx *= 0.97; p.life -= 0.03;
+    ctx.fillStyle = `hsla(${p.hue},100%,60%,${Math.max(p.life,0)})`;
+    if (p.star) drawStar(p.x,p.y,p.size*1.6,p.life*6);
+    else { ctx.beginPath(); ctx.arc(p.x,p.y,Math.max(0.1,p.size*p.life),0,Math.PI*2); ctx.fill(); }
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  // "ŞAP!" yazıları
+  for (const t of texts){
+    t.y -= 1.2; t.life -= 0.025;
+    ctx.save(); ctx.translate(t.x,t.y); ctx.rotate(t.rot);
+    const s = 1 + (1-t.life)*0.3;
+    ctx.scale(s,s);
+    ctx.globalAlpha = Math.max(t.life,0);
+    ctx.font = '900 54px Impact, system-ui, sans-serif';
+    ctx.textAlign='center'; ctx.lineWidth = 8; ctx.strokeStyle='#000';
+    ctx.strokeText(t.t,0,0); ctx.fillStyle='#ffe100'; ctx.fillText(t.t,0,0);
+    ctx.restore();
+  }
+  texts = texts.filter(t => t.life > 0);
+
+  // terlik: imleci takip eder, tıklayınca savrulur
+  if (swing > 0){
+    swing += 0.12 * swingDir;
+    if (swing >= 1){ swing = 1; swingDir = -1; }
+    if (swing <= 0 && swingDir === -1){ swing = 0; swingDir = 1; }
+  }
+  const k = swing;                          // 0 = bekleme, 1 = vuruş anı
+  const tilt = -0.5 + k * 0.7;              // geriden öne savrulur
+  const sc = 1 + k * 0.25;
+  drawSlipper(mouse.x + 20 - k*20, mouse.y + 40 - k*40, tilt, sc);
+
+  requestAnimationFrame(frame);
+}
+frame();
+</script>
+</body>
+</html>
